@@ -1,0 +1,158 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>File Chunking Simulator</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 900px; margin: 24px auto; padding: 0 16px; color: #222; }
+    h1 { font-size: 1.4rem; }
+    .box { border: 1px solid #ddd; border-radius: 8px; padding: 14px; margin: 14px 0; }
+    .muted { color: #666; font-size: .9rem; }
+    .stats { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 8px 0; }
+    .stats b { display: block; font-size: 1.1rem; }
+    table { border-collapse: collapse; width: 100%; font-size: .85rem; }
+    td, th { border-bottom: 1px solid #eee; padding: 4px 6px; text-align: left; word-break: break-all; }
+    details { margin-top: 8px; }
+    button, .btn { background: #2563eb; color: #fff; border: 0; padding: 8px 14px; border-radius: 6px; text-decoration: none; cursor: pointer; }
+    .flash { color: #b91c1c; }
+    #progress { display: none; position: sticky; top: 0; background: #fff; z-index: 5; }
+    #bar-wrap { background: #e5e7eb; border-radius: 8px; height: 18px; overflow: hidden; margin-top: 6px; }
+    #bar { background: #2563eb; height: 100%; width: 0; transition: width .2s; }
+    #bar.err { background: #b91c1c; }
+    button:disabled, .btn.disabled { opacity: .5; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+  <h1>Cloud-Based Distributed File Chunking &amp; Retrieval Simulator</h1>
+  <p class="muted">Storage backend: <b>{{ storage_name }}</b> &middot; Block size: <b>{{ block_kb }} KB</b></p>
+
+  <div id="progress" class="box">
+    <b id="plabel">Working…</b>
+    <div id="bar-wrap"><div id="bar"></div></div>
+  </div>
+
+  {% with msgs = get_flashed_messages() %}{% for m in msgs %}<p class="flash">{{ m }}</p>{% endfor %}{% endwith %}
+
+  <div class="box">
+    <form id="upform" action="/upload" method="post" enctype="multipart/form-data">
+      <input type="file" name="file" required>
+      <button type="submit">Split &amp; Upload</button>
+    </form>
+  </div>
+
+  {% for f in files %}
+  <div class="box">
+    <b>{{ f.filename }}</b> <span class="muted">(id: {{ f.file_id }})</span>
+    <div class="stats">
+      <span>Original size<b>{{ f.original_size | human }}</b></span>
+      <span>Blocks generated<b>{{ f.num_blocks }}</b></span>
+      <span>Block size<b>{{ f.block_size | human }}</b></span>
+      <span>Uploaded<b>{{ f.uploaded_at }}</b></span>
+    </div>
+    <p class="muted">Stored in: {{ f.storage }}<br>File SHA-256: {{ f.file_sha256 }}</p>
+    <a class="btn dl" href="/download/{{ f.file_id }}" data-id="{{ f.file_id }}" data-name="{{ f.filename }}">Reconstruct &amp; Download</a>
+    <details>
+      <summary>Storage details (each block = one S3 object)</summary>
+      <table>
+        <tr><th>#</th><th>S3 key</th><th>Size</th><th>SHA-256</th></tr>
+        {% for b in f.blocks %}
+        <tr><td>{{ b.index }}</td><td>{{ b.key }}</td><td>{{ b.size | human }}</td><td>{{ b.sha256[:16] }}…</td></tr>
+        {% endfor %}
+      </table>
+    </details>
+  </div>
+  {% else %}
+  <p class="muted">No files yet. Upload one above.</p>
+  {% endfor %}
+<script>
+const box = document.getElementById("progress"), bar = document.getElementById("bar"),
+      label = document.getElementById("plabel");
+let busy = false;
+
+function show(text, pct, err) {
+  box.style.display = "block";
+  label.textContent = text;
+  bar.style.width = Math.max(0, Math.min(100, pct)) + "%";
+  bar.classList.toggle("err", !!err);
+}
+function setBusy(b) {
+  busy = b;
+  document.querySelectorAll("button, .btn").forEach(e => e.classList.toggle("disabled", b));
+  document.querySelector("#upform button").disabled = b;
+}
+function fail(msg) { show("Error: " + msg, 100, true); setBusy(false); }
+
+// Poll a background job until it finishes. prefix = text shown in front of the counter.
+function poll(jobId, prefix, onDone) {
+  fetch("/progress/" + jobId).then(r => r.json()).then(j => {
+    if (j.error && j.state !== "error") return fail(j.error);
+    if (j.state === "error") return fail(j.error);
+    show(prefix + " " + j.done + " / " + j.total + " blocks", j.total ? 100 * j.done / j.total : 0);
+    if (j.state === "done") return onDone();
+    setTimeout(() => poll(jobId, prefix, onDone), 250);
+  }).catch(() => fail("lost connection to the server"));
+}
+
+// ---- Upload: browser -> server (real % from XHR), then server -> S3 (block counter)
+document.getElementById("upform").addEventListener("submit", e => {
+  e.preventDefault();
+  if (busy) return;
+  const file = e.target.file.files[0];
+  if (!file) return;
+  setBusy(true);
+  show("Sending file to server… 0%", 0);
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "/upload");
+  xhr.upload.onprogress = ev => {
+    if (ev.lengthComputable) {
+      const p = 100 * ev.loaded / ev.total;
+      show("Sending file to server… " + Math.round(p) + "%", p);
+    }
+  };
+  xhr.onload = () => {
+    let r = {};
+    try { r = JSON.parse(xhr.responseText); } catch (_) {}
+    if (xhr.status !== 200) return fail(r.error || "upload failed");
+    poll(r.job_id, "Splitting and storing in S3:", () => {
+      show("Done. Refreshing…", 100);
+      location.reload();
+    });
+  };
+  xhr.onerror = () => fail("upload failed");
+  xhr.send(new FormData(e.target));
+});
+
+// ---- Download: S3 -> server (block counter), then server -> browser (real %)
+document.querySelectorAll(".dl").forEach(a => a.addEventListener("click", e => {
+  e.preventDefault();
+  if (busy) return;
+  setBusy(true);
+  show("Starting…", 0);
+  fetch("/prepare/" + a.dataset.id, {method: "POST"}).then(r => r.json()).then(r => {
+    poll(r.job_id, "Fetching blocks from S3:", () => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("GET", "/fetch/" + r.job_id);
+      xhr.responseType = "blob";
+      xhr.onprogress = ev => {
+        if (ev.lengthComputable) {
+          const p = 100 * ev.loaded / ev.total;
+          show("Downloading to your computer… " + Math.round(p) + "%", p);
+        }
+      };
+      xhr.onload = () => {
+        if (xhr.status !== 200) return fail("download failed");
+        const url = URL.createObjectURL(xhr.response), l = document.createElement("a");
+        l.href = url; l.download = a.dataset.name; document.body.appendChild(l); l.click(); l.remove();
+        URL.revokeObjectURL(url);
+        show("Download complete: " + a.dataset.name, 100);
+        setBusy(false);
+      };
+      xhr.onerror = () => fail("download failed");
+      xhr.send();
+    });
+  }).catch(() => fail("could not start download"));
+}));
+</script>
+</body>
+</html>
